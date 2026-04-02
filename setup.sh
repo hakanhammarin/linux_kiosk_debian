@@ -5,7 +5,10 @@
 # =============================================================================
 # One-liner usage:
 #   curl -fsSL https://raw.githubusercontent.com/YOUR_USER/YOUR_REPO/main/kiosk_os/setup.sh \
-#     | sudo KIOSK_URL="https://yoursite.com" bash
+#     | sudo KIOSK_URL="https://10mila.se" WIFI_SSID="MyNetwork" WIFI_PSK="MyPassword" bash
+#
+# Open (no password) network:
+#   | sudo KIOSK_URL="https://10mila.se" WIFI_SSID="MyNetwork" bash
 # =============================================================================
 
 set -euo pipefail
@@ -13,6 +16,8 @@ set -euo pipefail
 # ─── Config (override via env vars before piping) ────────────────────────────
 KIOSK_URL="${KIOSK_URL:-https://10mila.se}"
 KIOSK_USER="${KIOSK_USER:-kiosk}"
+WIFI_SSID="${WIFI_SSID:-guest123}"        # leave empty to skip WiFi config
+WIFI_PSK="${WIFI_PSK:-guest123}"          # leave empty for open network
 
 # ─── Colors ──────────────────────────────────────────────────────────────────
 G='\033[0;32m'; Y='\033[1;33m'; R='\033[0;31m'; N='\033[0m'
@@ -26,6 +31,12 @@ die()  { echo -e "${R}[-]${N} $*" >&2; exit 1; }
 
 log "Kiosk URL : $KIOSK_URL"
 log "Kiosk user: $KIOSK_USER"
+if [[ -n "$WIFI_SSID" ]]; then
+    [[ -n "$WIFI_PSK" ]] && log "WiFi      : $WIFI_SSID (PSK)" \
+                         || log "WiFi      : $WIFI_SSID (open)"
+else
+    warn "WiFi      : not configured (set WIFI_SSID to enable)"
+fi
 
 # ─── 1. Base system ──────────────────────────────────────────────────────────
 log "Updating system..."
@@ -38,13 +49,19 @@ apt-get autoremove -y -q --purge
 log "Installing minimal X11 + Openbox..."
 apt-get install -y --no-install-recommends \
     xorg \
+    xserver-xorg-input-libinput \
+    xserver-xorg-input-evdev \
     openbox \
+    xterm \
     x11-xserver-utils \
     unclutter \
     curl \
     wget \
     gnupg \
     ufw \
+    wpasupplicant \
+    iw \
+    rfkill \
     libgtk-3-0 \
     libnss3 \
     libxss1 \
@@ -144,10 +161,12 @@ cat > "/home/${KIOSK_USER}/.config/openbox/rc.xml" <<'OBRC'
   <theme><name>Clearlooks</name><titleLayout>NLIMC</titleLayout></theme>
   <desktops><number>1</number><firstdesk>1</firstdesk><popup>yes</popup></desktops>
 
-  <!-- Disable ALL keyboard shortcuts -->
+  <!-- Hidden maintenance shortcut — Ctrl+Alt+T opens xterm -->
   <keyboard>
     <chainQuitKey>C-g</chainQuitKey>
-    <!-- No keybinds defined = no shortcuts available -->
+    <keybind key="C-A-t">
+      <action name="Execute"><command>xterm -fa Monospace -fs 12 -bg black -fg white</command></action>
+    </keybind>
   </keyboard>
 
   <!-- Disable all mouse context menus -->
@@ -177,6 +196,7 @@ OBRC
 # ─── 9. Xorg hardening — no VT switch, no Ctrl+Alt+BS ────────────────────────
 log "Hardening Xorg..."
 mkdir -p /etc/X11/xorg.conf.d
+
 cat > /etc/X11/xorg.conf.d/10-kiosk.conf <<'XORG'
 Section "ServerFlags"
     Option "DontVTSwitch"  "true"
@@ -187,6 +207,27 @@ Section "ServerFlags"
     Option "OffTime"       "0"
 EndSection
 XORG
+
+# libinput — touchpad + mouse config (Dell PC14250 uses I2C/HID touchpad)
+cat > /etc/X11/xorg.conf.d/40-libinput.conf <<'LIBINPUT'
+Section "InputClass"
+    Identifier      "libinput touchpad"
+    MatchIsTouchpad "on"
+    Driver          "libinput"
+    Option "Tapping"          "on"
+    Option "TappingDrag"      "on"
+    Option "NaturalScrolling" "on"
+    Option "DisableWhileTyping" "on"
+    Option "AccelSpeed"       "0.3"
+EndSection
+
+Section "InputClass"
+    Identifier  "libinput pointer"
+    MatchIsPointer "on"
+    Driver      "libinput"
+    Option "AccelSpeed" "0.0"
+EndSection
+LIBINPUT
 
 # ─── 10. Edge bookmarks + policy ────────────────────────────────────────────
 log "Configuring Edge bookmarks and policy..."
@@ -243,7 +284,66 @@ POLICY
 # ─── 11. Fix ownership ───────────────────────────────────────────────────────
 chown -R "${KIOSK_USER}:${KIOSK_USER}" "/home/${KIOSK_USER}"
 
-# ─── 12. Firewall ────────────────────────────────────────────────────────────
+# ─── 12. WiFi (wpa_supplicant) ───────────────────────────────────────────────
+if [[ -n "$WIFI_SSID" ]]; then
+    log "Configuring WiFi: SSID='${WIFI_SSID}'..."
+
+    # Write wpa_supplicant config
+    WPA_CONF=/etc/wpa_supplicant/wpa_supplicant-wlan0.conf
+    {
+        echo "ctrl_interface=DIR=/var/run/wpa_supplicant GROUP=netdev"
+        echo "update_config=0"
+        echo ""
+        if [[ -n "$WIFI_PSK" ]]; then
+            # PSK network — hash the passphrase so plaintext is never stored
+            wpa_passphrase "$WIFI_SSID" "$WIFI_PSK"
+        else
+            # Open network
+            echo "network={"
+            echo "    ssid=\"${WIFI_SSID}\""
+            echo "    key_mgmt=NONE"
+            echo "}"
+        fi
+    } > "$WPA_CONF"
+    chmod 600 "$WPA_CONF"
+
+    # Detect wireless interface name (wlan0, wlp2s0, etc.)
+    WLAN_IF=""
+    for iface in /sys/class/net/wl*; do
+        [[ -e "$iface" ]] && WLAN_IF=$(basename "$iface") && break
+    done
+    WLAN_IF="${WLAN_IF:-wlan0}"   # fallback
+
+    # systemd network file — DHCP on the wireless interface
+    mkdir -p /etc/systemd/network
+    cat > "/etc/systemd/network/20-${WLAN_IF}.network" <<NETCFG
+[Match]
+Name=${WLAN_IF}
+
+[Network]
+DHCP=yes
+DNSSEC=no
+
+[DHCP]
+RouteMetric=20
+NETCFG
+
+    # Enable wpa_supplicant for this interface + networkd
+    systemctl enable "wpa_supplicant@${WLAN_IF}.service"
+    systemctl enable systemd-networkd
+    systemctl enable systemd-resolved
+
+    # Create symlink so wpa_supplicant@wlan0 finds the right config
+    ln -sf "$WPA_CONF" \
+        "/etc/wpa_supplicant/wpa_supplicant-${WLAN_IF}.conf" 2>/dev/null || true
+
+    log "WiFi configured on interface: ${WLAN_IF}"
+    warn "PSK passphrase has been hashed — plaintext is NOT stored on disk."
+else
+    warn "Skipping WiFi config (WIFI_SSID not set)."
+fi
+
+# ─── 13. Firewall ────────────────────────────────────────────────────────────
 log "Configuring UFW firewall..."
 ufw --force reset
 ufw default deny incoming
@@ -251,14 +351,15 @@ ufw default allow outgoing
 ufw allow 22/tcp comment "SSH (remove if not needed)"
 ufw --force enable
 
-# ─── 13. Disable unnecessary services ────────────────────────────────────────
+# ─── 14. Disable unnecessary services ────────────────────────────────────────
 log "Disabling unnecessary services..."
-SERVICES=(bluetooth avahi-daemon cups ModemManager wpa_supplicant)
+SERVICES=(bluetooth avahi-daemon cups ModemManager)
+# Note: wpa_supplicant is kept — managed per-interface by wpa_supplicant@wlan0
 for svc in "${SERVICES[@]}"; do
     systemctl disable --now "$svc" 2>/dev/null || true
 done
 
-# ─── 14. Remove bloatware ────────────────────────────────────────────────────
+# ─── 15. Remove bloatware ────────────────────────────────────────────────────
 log "Removing bloatware..."
 BLOAT=(
     at anacron cron
@@ -272,10 +373,10 @@ apt-get purge -y "${BLOAT[@]}" 2>/dev/null || true
 apt-get autoremove -y --purge
 apt-get clean
 
-# ─── 15. Reload systemd ──────────────────────────────────────────────────────
+# ─── 16. Reload systemd ──────────────────────────────────────────────────────
 systemctl daemon-reload
 
-# ─── 16. Read-only overlay (UWF equivalent) ───────────────────────────────────
+# ─── 17. Read-only overlay (UWF equivalent) ───────────────────────────────────
 # Overlayfs: disk = read-only lower, RAM tmpfs = upper.
 # All writes during a session go to RAM → reboot = pristine state.
 log "Installing overlayfs / read-only mode (UWF equivalent)..."

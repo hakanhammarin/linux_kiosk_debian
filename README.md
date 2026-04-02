@@ -21,16 +21,22 @@ Runs Microsoft Edge Stable in full kiosk mode — no address bar, no shortcuts, 
 
 ## One-liner install (after base Debian install)
 
+**Wired (ethernet):**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/YOUR_USER/YOUR_REPO/main/kiosk_os/setup.sh \
-  | sudo KIOSK_URL="https://yoursite.com" bash
+  | sudo KIOSK_URL="https://10mila.se" bash
 ```
 
-Or with wget:
-
+**WiFi — PSK (password):**
 ```bash
-wget -qO- https://raw.githubusercontent.com/YOUR_USER/YOUR_REPO/main/kiosk_os/setup.sh \
-  | sudo KIOSK_URL="https://yoursite.com" bash
+curl -fsSL https://raw.githubusercontent.com/YOUR_USER/YOUR_REPO/main/kiosk_os/setup.sh \
+  | sudo KIOSK_URL="https://10mila.se" WIFI_SSID="MyNetwork" WIFI_PSK="MyPassword" bash
+```
+
+**WiFi — open (no password):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/YOUR_USER/YOUR_REPO/main/kiosk_os/setup.sh \
+  | sudo KIOSK_URL="https://10mila.se" WIFI_SSID="MyOpenNetwork" bash
 ```
 
 **Environment variables:**
@@ -39,6 +45,11 @@ wget -qO- https://raw.githubusercontent.com/YOUR_USER/YOUR_REPO/main/kiosk_os/se
 |---|---|---|
 | `KIOSK_URL` | `https://10mila.se` | URL Edge opens on boot |
 | `KIOSK_USER` | `kiosk` | System user that runs the session |
+| `WIFI_SSID` | _(empty)_ | WiFi network name — skip WiFi config if not set |
+| `WIFI_PSK` | _(empty)_ | WiFi passphrase — omit for open networks |
+| `OVERLAYROOT_TMPFS_SIZE` | `512M` | RAM budget for write cache |
+
+> **Security:** The PSK passphrase is hashed with `wpa_passphrase` before being written to disk. The plaintext password is never stored in any file.
 
 ---
 
@@ -221,6 +232,45 @@ sudo systemctl restart systemd-logind
 ```bash
 # Edit .xinitrc as root and update the URL, then reboot
 sudo nano /home/kiosk/.xinitrc
+sudo reboot
+```
+
+---
+
+## Touchpad / mouse troubleshooting
+
+The setup script installs `xserver-xorg-input-libinput` and writes `/etc/X11/xorg.conf.d/40-libinput.conf` with:
+
+- Tap-to-click enabled
+- Natural scrolling enabled
+- Disable-while-typing enabled
+
+If the touchpad still does not work after a reboot:
+
+```bash
+# Check what Xorg found at startup
+grep -i "input\|synaptic\|libinput\|touchpad" /var/log/Xorg.0.log
+
+# List all detected input devices
+xinput list
+
+# Check if the kernel sees the touchpad at all
+libinput list-devices | grep -A5 -i touch
+```
+
+**Dell PC14250 specific:** The touchpad uses the I2C-HID bus. If `libinput list-devices` shows the device but Xorg ignores it, verify the kernel module is loaded:
+
+```bash
+lsmod | grep i2c_hid
+# If missing:
+sudo modprobe i2c_hid_acpi
+# To make it persistent:
+echo "i2c_hid_acpi" | sudo tee /etc/modules-load.d/touchpad.conf
+```
+
+After adding the module, rebuild initramfs and reboot:
+```bash
+sudo update-initramfs -u
 sudo reboot
 ```
 
